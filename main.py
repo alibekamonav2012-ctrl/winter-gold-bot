@@ -1,341 +1,517 @@
 
+
 import os
 import sqlite3
-from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardButton, InlineKeyboardMarkup
+
+from telegram import (
+    Update, ReplyKeyboardMarkup,
+    InlineKeyboardMarkup, InlineKeyboardButton
+)
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
     CallbackQueryHandler, ContextTypes, filters
 )
 
-# MAXFIY SOZLAMALAR
-TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = 8510722085
-CARD = os.getenv("PAYMENT_CARD", "")
-CARD_NAME = os.getenv("CARD_NAME", "Surayyo Shomrodova")
 HELP = "@RayzeR5"
 
 GOLD_PRICE = 110
-MIN_TOPUP = 11000
-SKIN_RATE = 1.2571
+MIN_DEPOSIT = 11000
 
-db = sqlite3.connect("winter_gold.db", check_same_thread=False)
-db.execute("""CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY, balance INTEGER DEFAULT 0
-)""")
-db.execute("""CREATE TABLE IF NOT EXISTS payments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    uid INTEGER, amount INTEGER, status TEXT DEFAULT 'pending'
-)""")
-db.execute("""CREATE TABLE IF NOT EXISTS orders (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    uid INTEGER, gold INTEGER, cost INTEGER,
-    skin REAL, gameid TEXT, status TEXT DEFAULT 'new'
-)""")
-db.commit()
+TOKEN = os.getenv("BOT_TOKEN")
+PAYMENT_CARD = os.getenv("PAYMENT_CARD")
+CARD_NAME = os.getenv("CARD_NAME")
 
-MENU = ReplyKeyboardMarkup([
-    ["🪙 Gold sotib olish", "💰 Balans"],
-    ["💳 Balans to‘ldirish", "🆔 Profil"],
-    ["📋 Buyurtmalarim", "🆘 Yordam"]
-], resize_keyboard=True)
+DB = "winter_gold.db"
 
-def get_balance(uid):
-    db.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (uid,))
-    db.commit()
-    return db.execute(
-        "SELECT balance FROM users WHERE id=?", (uid,)
-    ).fetchone()[0]
+MENU = ReplyKeyboardMarkup(
+    [
+        ["🪙 Gold sotib olish", "💳 Balans to‘ldirish"],
+        ["💰 Mening balansim", "📦 Mening buyurtmalarim"],
+        ["☎️ Yordam"]
+    ],
+    resize_keyboard=True
+)
+
+
+def connect():
+    return sqlite3.connect(DB)
+
+
+def init_db():
+    with connect() as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                balance INTEGER DEFAULT 0
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS payments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                amount INTEGER,
+                status TEXT DEFAULT 'pending'
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                gold INTEGER,
+                cost INTEGER,
+                status TEXT DEFAULT 'pending'
+            )
+        """)
+
+
+def register(user):
+    with connect() as con:
+        con.execute("""
+            INSERT OR IGNORE INTO users
+            (user_id, username, balance)
+            VALUES (?, ?, 0)
+        """, (user.id, user.username or "No username"))
+
+
+def balance(user_id):
+    with connect() as con:
+        row = con.execute(
+            "SELECT balance FROM users WHERE user_id=?",
+            (user_id,)
+        ).fetchone()
+    return row[0] if row else 0
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    get_balance(uid)
+    register(update.effective_user)
+    context.user_data.clear()
+
+    if update.effective_user.id == ADMIN_ID:
+        await update.message.reply_text(
+            "👑 WINTER GOLD ADMIN PANEL\n"
+            "Bot boshqaruv paneliga xush kelibsiz!\n\n"
+            "/orders - Buyurtmalar\n"
+            "/users - Mijozlar",
+            reply_markup=MENU
+        )
+    else:
+        await update.message.reply_text(
+            "❄️ WINTER GOLD ga xush kelibsiz!\n\n"
+            "🪙 100 Gold = 11 000 so‘m\n"
+            "💳 Minimal to‘lov = 11 000 so‘m",
+            reply_markup=MENU
+        )
+
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     await update.message.reply_text(
-        "🎄 Xush kelibsiz!\n"
-        "❄️ WINTER GOLD ❄️\n\n"
-        "🪙 100 Gold = 11 000 so‘m\n"
-        "Minimal to‘lov: 11 000 so‘m",
+        "Bekor qilindi.",
         reply_markup=MENU
     )
 
-async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    msg = update.message.text
-    bal = get_balance(uid)
 
-    if msg == "💰 Balans":
-        await update.message.reply_text(f"💰 Balansingiz: {bal:,} so‘m")
+async def admin_only(update, context):
+    return update.effective_user.id == ADMIN_ID
 
-    elif msg == "🆔 Profil":
-        await update.message.reply_text(
-            f"🆔 ID: {uid}\n💰 Balans: {bal:,} so‘m"
-        )
 
-    elif msg == "🆘 Yordam":
-        await update.message.reply_text(f"Yordam: {HELP}")
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    register(user)
+    text = update.message.text
 
-    elif msg == "💳 Balans to‘ldirish":
-        if not CARD:
-            await update.message.reply_text(
-                "To‘lov kartasi hali sozlanmagan. Adminga murojaat qiling."
-            )
-            return
-        context.user_data.clear()
-        context.user_data["step"] = "topup"
-        await update.message.reply_text(
-            f"💳 Karta: {CARD}\n"
-            f"👤 Karta egasi: {CARD_NAME}\n\n"
-            f"Minimal to‘lov: {MIN_TOPUP:,} so‘m.\n"
-            "Qancha pul kiritmoqchisiz? Summani yuboring."
-        )
-
-    elif msg == "🪙 Gold sotib olish":
-        context.user_data.clear()
-        context.user_data["step"] = "gold"
-        await update.message.reply_text(
-            "Necha Gold olmoqchisiz? Miqdorni raqam bilan yuboring."
-        )
-
-    elif msg == "📋 Buyurtmalarim":
-        rows = db.execute(
-            "SELECT id,gold,skin,status FROM orders "
-            "WHERE uid=? ORDER BY id DESC LIMIT 15", (uid,)
-        ).fetchall()
-        if not rows:
-            await update.message.reply_text("Hozircha buyurtma yo‘q.")
-        else:
-            text = "\n".join(
-                f"#{r[0]} | {r[1]} Gold | Skin: {r[2]:.2f} | {r[3]}"
-                for r in rows
-            )
-            await update.message.reply_text(text)
-
-    elif msg == "👑 Admin panel" and uid == ADMIN_ID:
-        await update.message.reply_text(
-            "/pending - kutilayotgan to‘lovlar\n"
-            "/orders - oxirgi buyurtmalar\n"
-            "/users - foydalanuvchilar soni"
-        )
-
-    elif context.user_data.get("step") == "topup":
+    if context.user_data.get("step") == "deposit":
         try:
-            amount = int(msg.replace(" ", ""))
-            if amount < MIN_TOPUP:
+            amount = int(text.replace(" ", ""))
+            if amount < MIN_DEPOSIT:
                 raise ValueError
         except ValueError:
             await update.message.reply_text(
-                f"Kamida {MIN_TOPUP:,} so‘m kiriting."
+                "❌ Eng kam to‘lov 11 000 so‘m.\n"
+                "To‘g‘ri summani kiriting:"
             )
             return
 
-        cur = db.execute(
-            "INSERT INTO payments(uid,amount) VALUES(?,?)",
-            (uid, amount)
-        )
-        db.commit()
-        pid = cur.lastrowid
-        context.user_data.clear()
-        context.user_data["payment_id"] = pid
-        await update.message.reply_text(
-            f"💳 Karta: {CARD}\n"
-            f"👤 {CARD_NAME}\n"
-            f"💰 To‘lov: {amount:,} so‘m\n\n"
-            "To‘lovni amalga oshiring va chek rasmini shu chatga yuboring."
-        )
+        with connect() as con:
+            cur = con.execute(
+                "INSERT INTO payments (user_id, amount) VALUES (?, ?)",
+                (user.id, amount)
+            )
+            payment_id = cur.lastrowid
 
-    elif context.user_data.get("step") == "gold":
+        context.user_data["payment_id"] = payment_id
+        context.user_data["step"] = "receipt"
+
+        await update.message.reply_text(
+            f"💳 To‘lov ma’lumotlari:\n\n"
+            f"👤 Karta egasi: {CARD_NAME}\n"
+            f"💳 Karta: {PAYMENT_CARD}\n"
+            f"💰 Summa: {amount:,} so‘m\n\n"
+            "To‘lovni amalga oshiring va chek rasmini yuboring."
+        )
+        return
+
+    if context.user_data.get("step") == "gold":
         try:
-            gold = int(msg)
-            if gold <= 0 or gold > 100000:
+            gold = int(text)
+            if gold < 1 or gold > 100000:
                 raise ValueError
         except ValueError:
-            await update.message.reply_text("Gold miqdorini to‘g‘ri kiriting.")
+            await update.message.reply_text(
+                "❌ Gold miqdorini butun son bilan kiriting:"
+            )
             return
 
         cost = gold * GOLD_PRICE
-        skin = gold * SKIN_RATE
 
-        if bal < cost:
+        if balance(user.id) < cost:
             await update.message.reply_text(
-                f"Balansingiz yetarli emas.\n"
+                f"❌ Balansingiz yetarli emas.\n"
                 f"Kerak: {cost:,} so‘m\n"
-                f"Balans: {bal:,} so‘m"
+                f"Balans: {balance(user.id):,} so‘m\n\n"
+                "Avval balansingizni to‘ldiring."
             )
-            return
-
-        context.user_data["gold"] = gold
-        context.user_data["cost"] = cost
-        context.user_data["skin"] = skin
-        context.user_data["step"] = "gameid"
-        await update.message.reply_text(
-            f"🪙 Gold: {gold}\n"
-            f"💰 Narxi: {cost:,} so‘m\n"
-            f"🎯 Skin joylash narxi: {skin:.2f} Gold\n\n"
-            "Standoff 2 o‘yin ID raqamingizni yuboring."
-        )
-
-    elif context.user_data.get("step") == "gameid":
-        gold = context.user_data["gold"]
-        cost = context.user_data["cost"]
-        skin = context.user_data["skin"]
-
-        if not msg.strip():
-            await update.message.reply_text("O‘yin ID raqamini yuboring.")
-            return
-
-        if get_balance(uid) < cost:
             context.user_data.clear()
-            await update.message.reply_text("Balansingiz yetarli emas.")
             return
 
-        db.execute(
-            "UPDATE users SET balance=balance-? WHERE id=?", (cost, uid)
-        )
-        cur = db.execute(
-            "INSERT INTO orders(uid,gold,cost,skin,gameid) VALUES(?,?,?,?,?)",
-            (uid, gold, cost, skin, msg.strip())
-        )
-        db.commit()
-        oid = cur.lastrowid
+        with connect() as con:
+            con.execute(
+                "UPDATE users SET balance=balance-? WHERE user_id=?",
+                (cost, user.id)
+            )
+            cur = con.execute(
+                "INSERT INTO orders (user_id, gold, cost) "
+                "VALUES (?, ?, ?)",
+                (user.id, gold, cost)
+            )
+            order_id = cur.lastrowid
+
         context.user_data.clear()
 
         await update.message.reply_text(
-            f"✅ Buyurtma #{oid} qabul qilindi!\n"
+            f"✅ Buyurtmangiz qabul qilindi!\n\n"
+            f"📦 Buyurtma: #{order_id}\n"
             f"🪙 Gold: {gold}\n"
-            f"🎯 Skin narxi: {skin:.2f} Gold\n"
-            "Admin buyurtmani tekshiradi."
+            f"💰 Narxi: {cost:,} so‘m\n\n"
+            "Admin buyurtmangizni ko‘rib chiqadi.",
+            reply_markup=MENU
         )
+
+        buttons = InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                "✅ Bajarildi",
+                callback_data=f"ord:done:{order_id}"
+            ),
+            InlineKeyboardButton(
+                "↩️ Pulni qaytarish",
+                callback_data=f"ord:refund:{order_id}"
+            )
+        ]])
+
         await context.bot.send_message(
             ADMIN_ID,
-            f"🛒 Yangi buyurtma #{oid}\n"
-            f"Foydalanuvchi: {uid}\n"
-            f"Gold: {gold}\nSkin: {skin:.2f}\n"
-            f"O‘yin ID: {msg}",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("✅ Bajarildi", callback_data=f"done:{oid}"),
-                InlineKeyboardButton("↩️ Qaytarish", callback_data=f"refund:{oid}")
-            ]])
+            f"📦 YANGI BUYURTMA #{order_id}\n\n"
+            f"👤 Mijoz: {user.full_name}\n"
+            f"🆔 ID: {user.id}\n"
+            f"🪙 Gold: {gold}\n"
+            f"💰 Narxi: {cost:,} so‘m",
+            reply_markup=buttons
+        )
+        return
+
+    if text == "💳 Balans to‘ldirish":
+        context.user_data["step"] = "deposit"
+        await update.message.reply_text(
+            "💰 Qancha pul to‘ldirmoqchisiz?\n"
+            "Minimal summa: 11 000 so‘m"
+        )
+
+    elif text == "🪙 Gold sotib olish":
+        context.user_data["step"] = "gold"
+        await update.message.reply_text(
+            "🪙 Qancha Gold olmoqchisiz?\n"
+            "1 Gold = 110 so‘m\n\n"
+            "Gold miqdorini kiriting:"
+        )
+
+    elif text == "💰 Mening balansim":
+        await update.message.reply_text(
+            f"💰 Balansingiz: {balance(user.id):,} so‘m"
+        )
+
+    elif text == "📦 Mening buyurtmalarim":
+        with connect() as con:
+            rows = con.execute(
+                "SELECT id, gold, cost, status FROM orders "
+                "WHERE user_id=? ORDER BY id DESC LIMIT 10",
+                (user.id,)
+            ).fetchall()
+
+        if not rows:
+            await update.message.reply_text("Sizda buyurtmalar yo‘q.")
+        else:
+            result = "📦 BUYURTMALAR:\n\n"
+            for oid, gold, cost, status in rows:
+                result += (
+                    f"#{oid} | {gold} Gold | {cost:,} so‘m\n"
+                    f"Holati: {status}\n\n"
+                )
+            await update.message.reply_text(result)
+
+    elif text == "☎️ Yordam":
+        await update.message.reply_text(
+            f"☎️ Admin bilan bog‘lanish: {HELP}"
         )
 
     else:
-        await update.message.reply_text("Menyudan kerakli bo‘limni tanlang.")
+        await update.message.reply_text(
+            "Kerakli bo‘limni tanlang.",
+            reply_markup=MENU
+        )
+
 
 async def receipt(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    pid = context.user_data.get("payment_id")
-    if not pid:
-        await update.message.reply_text("Avval balans to‘ldirish bo‘limidan boshlang.")
+    user = update.effective_user
+
+    if context.user_data.get("step") != "receipt":
         return
 
-    row = db.execute(
-        "SELECT uid,amount,status FROM payments WHERE id=?", (pid,)
-    ).fetchone()
-    if not row or row[2] != "pending":
-        await update.message.reply_text("Bu to‘lov so‘rovi topilmadi.")
+    payment_id = context.user_data.get("payment_id")
+    if not payment_id:
+        await update.message.reply_text("To‘lov so‘rovi topilmadi.")
         return
+
+    with connect() as con:
+        row = con.execute(
+            "SELECT amount, status FROM payments "
+            "WHERE id=? AND user_id=?",
+            (payment_id, user.id)
+        ).fetchone()
+
+        if not row or row[1] != "pending":
+            await update.message.reply_text("To‘lov so‘rovi yaroqsiz.")
+            context.user_data.clear()
+            return
+
+        con.execute(
+            "UPDATE payments SET status='submitted' WHERE id=?",
+            (payment_id,)
+        )
+
+    context.user_data.clear()
+
+    buttons = InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            "✅ Tasdiqlash",
+            callback_data=f"pay:approve:{payment_id}"
+        ),
+        InlineKeyboardButton(
+            "❌ Rad etish",
+            callback_data=f"pay:reject:{payment_id}"
+        )
+    ]])
 
     await context.bot.send_photo(
-        ADMIN_ID,
-        update.message.photo[-1].file_id,
-        caption=f"💳 To‘lov #{pid}\nID: {row[0]}\nSumma: {row[1]:,} so‘m",
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ Tasdiqlash", callback_data=f"pay:{pid}")
-        ]])
+        chat_id=ADMIN_ID,
+        photo=update.message.photo[-1].file_id,
+        caption=(
+            f"🧾 YANGI TO‘LOV CHEKI\n\n"
+            f"🆔 To‘lov: #{payment_id}\n"
+            f"👤 Mijoz: {user.full_name}\n"
+            f"ID: {user.id}\n"
+            f"💰 Summa: {row[0]:,} so‘m"
+        ),
+        reply_markup=buttons
     )
-    context.user_data.pop("payment_id", None)
-    await update.message.reply_text("Chek adminga yuborildi. Tekshiruv kutilmoqda.")
 
-async def admin_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
+    await update.message.reply_text(
+        "✅ Chek adminga yuborildi.\n"
+        "To‘lov tekshirilgach balansingiz to‘ldiriladi.",
+        reply_markup=MENU
+    )
 
-    if q.from_user.id != ADMIN_ID:
+
+async def admin_callback(update, context):
+    query = update.callback_query
+
+    if query.from_user.id != ADMIN_ID:
+        await query.answer("Siz admin emassiz!", show_alert=True)
         return
 
-    action, sid = q.data.split(":")
-    sid = int(sid)
+    await query.answer()
+    parts = query.data.split(":")
+    kind, action, item_id = parts
+    item_id = int(item_id)
 
-    if action == "pay":
-        row = db.execute(
-            "SELECT uid,amount,status FROM payments WHERE id=?", (sid,)
-        ).fetchone()
-        if not row or row[2] != "pending":
-            await q.answer("Bu to‘lov avval ko‘rib chiqilgan.", show_alert=True)
-            return
+    if kind == "pay":
+        with connect() as con:
+            row = con.execute(
+                "SELECT user_id, amount, status FROM payments WHERE id=?",
+                (item_id,)
+            ).fetchone()
 
-        db.execute("UPDATE users SET balance=balance+? WHERE id=?",
-                   (row[1], row[0]))
-        db.execute("UPDATE payments SET status='approved' WHERE id=?", (sid,))
-        db.commit()
-        await context.bot.send_message(
-            row[0], f"✅ To‘lov tasdiqlandi!\nBalansingizga {row[1]:,} so‘m qo‘shildi."
-        )
-        await q.edit_message_caption("✅ To‘lov tasdiqlandi.")
+            if not row or row[2] != "submitted":
+                await query.message.reply_text(
+                    "Bu to‘lov avval ko‘rib chiqilgan."
+                )
+                return
 
-    elif action in ("done", "refund"):
-        row = db.execute(
-            "SELECT uid,gold,cost,status FROM orders WHERE id=?", (sid,)
-        ).fetchone()
-        if not row or row[3] != "new":
-            await q.answer("Buyurtma avval ko‘rib chiqilgan.", show_alert=True)
-            return
+            uid, amount, status = row
 
-        if action == "done":
-            db.execute("UPDATE orders SET status='Bajarildi' WHERE id=?", (sid,))
-            await context.bot.send_message(row[0], f"✅ #{sid} buyurtmangiz bajarildi.")
-            await q.edit_message_text(f"✅ #{sid} bajarildi.")
-        else:
-            db.execute("UPDATE users SET balance=balance+? WHERE id=?",
-                       (row[2], row[0]))
-            db.execute("UPDATE orders SET status='Qaytarildi' WHERE id=?", (sid,))
+            if action == "approve":
+                con.execute(
+                    "UPDATE payments SET status='approved' WHERE id=?",
+                    (item_id,)
+                )
+                con.execute(
+                    "UPDATE users SET balance=balance+? WHERE user_id=?",
+                    (amount, uid)
+                )
+            elif action == "reject":
+                con.execute(
+                    "UPDATE payments SET status='rejected' WHERE id=?",
+                    (item_id,)
+                )
+            else:
+                return
+
+        if action == "approve":
             await context.bot.send_message(
-                row[0], f"↩️ #{sid} bekor qilindi. {row[2]:,} so‘m balansga qaytarildi."
+                uid,
+                f"✅ To‘lov tasdiqlandi!\n"
+                f"💰 Balansingizga {amount:,} so‘m qo‘shildi."
             )
-            await q.edit_message_text(f"↩️ #{sid} bekor qilindi.")
+            await query.edit_message_caption(
+                caption=f"✅ To‘lov #{item_id} tasdiqlandi."
+            )
+        else:
+            await context.bot.send_message(
+                uid,
+                "❌ To‘lov chekingiz rad etildi. "
+                "Admin bilan bog‘laning."
+            )
+            await query.edit_message_caption(
+                caption=f"❌ To‘lov #{item_id} rad etildi."
+            )
 
-        db.commit()
+    elif kind == "ord":
+        with connect() as con:
+            row = con.execute(
+                "SELECT user_id, cost, status FROM orders WHERE id=?",
+                (item_id,)
+            ).fetchone()
 
-async def pending(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+            if not row or row[2] != "pending":
+                await query.message.reply_text(
+                    "Buyurtma avval ko‘rib chiqilgan."
+                )
+                return
+
+            uid, cost, status = row
+
+            if action == "done":
+                con.execute(
+                    "UPDATE orders SET status='done' WHERE id=?",
+                    (item_id,)
+                )
+                message = "✅ Buyurtmangiz bajarildi!"
+            elif action == "refund":
+                con.execute(
+                    "UPDATE orders SET status='refunded' WHERE id=?",
+                    (item_id,)
+                )
+                con.execute(
+                    "UPDATE users SET balance=balance+? WHERE user_id=?",
+                    (cost, uid)
+                )
+                message = (
+                    f"↩️ Buyurtma bekor qilindi. "
+                    f"{cost:,} so‘m balansingizga qaytarildi."
+                )
+            else:
+                return
+
+        await context.bot.send_message(uid, message)
+        await query.edit_message_text(
+            f"📦 Buyurtma #{item_id} holati: {action}"
+        )
+
+
+async def orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await admin_only(update, context):
         return
-    rows = db.execute(
-        "SELECT id,uid,amount FROM payments WHERE status='pending'"
-    ).fetchall()
-    text = "\n".join(
-        f"#{r[0]} | ID {r[1]} | {r[2]:,} so‘m" for r in rows
-    )
-    await update.message.reply_text(text or "Kutilayotgan to‘lov yo‘q.")
 
-async def admin_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return
-    rows = db.execute(
-        "SELECT id,uid,gold,status FROM orders ORDER BY id DESC LIMIT 20"
-    ).fetchall()
-    text = "\n".join(
-        f"#{r[0]} | ID {r[1]} | {r[2]} Gold | {r[3]}" for r in rows
-    )
-    await update.message.reply_text(text or "Buyurtmalar yo‘q.")
+    with connect() as con:
+        rows = con.execute(
+            "SELECT id, user_id, gold, cost, status "
+            "FROM orders ORDER BY id DESC LIMIT 20"
+        ).fetchall()
 
-async def admin_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not rows:
+        await update.message.reply_text("Buyurtmalar yo‘q.")
         return
-    count = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-    await update.message.reply_text(f"Foydalanuvchilar: {count}")
+
+    result = "📦 OXIRGI BUYURTMALAR:\n\n"
+    for oid, uid, gold, cost, status in rows:
+        result += (
+            f"#{oid} | ID: {uid}\n"
+            f"{gold} Gold | {cost:,} so‘m | {status}\n\n"
+        )
+    await update.message.reply_text(result)
+
+
+async def users(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await admin_only(update, context):
+        return
+
+    with connect() as con:
+        rows = con.execute(
+            "SELECT user_id, username, balance FROM users "
+            "ORDER BY user_id DESC LIMIT 50"
+        ).fetchall()
+
+    if not rows:
+        await update.message.reply_text("Mijozlar yo‘q.")
+        return
+
+    result = "👥 MIJOZLAR:\n\n"
+    for uid, username, bal in rows:
+        result += (
+            f"@{username} | ID: {uid}\n"
+            f"Balans: {bal:,} so‘m\n\n"
+        )
+    await update.message.reply_text(result)
+
 
 def main():
     if not TOKEN:
-        raise RuntimeError("BOT_TOKEN maxfiy sozlamasiga token kiriting.")
+        raise RuntimeError("BOT_TOKEN secret topilmadi!")
+
+    if not PAYMENT_CARD or not CARD_NAME:
+        raise RuntimeError("Karta sozlamalari topilmadi!")
+
+    init_db()
 
     app = Application.builder().token(TOKEN).build()
+
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("pending", pending))
-    app.add_handler(CommandHandler("orders", admin_orders))
-    app.add_handler(CommandHandler("users", admin_users))
-    app.add_handler(CallbackQueryHandler(admin_action))
-    app.add_handler(MessageHandler(filters.PHOTO, receipt))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, menu))
+    app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(CommandHandler("orders", orders))
+    app.add_handler(CommandHandler("users", users))
+
+    app.add_handler(CallbackQueryHandler(admin_callback))
+    app.add_handler(
+        MessageHandler(filters.PHOTO, receipt)
+    )
+    app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
+    )
+
+    print("WINTER GOLD BOT ishga tushdi!")
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
-
